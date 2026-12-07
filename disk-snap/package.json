@@ -1,0 +1,15 @@
+{
+  "name": "disk-snap",
+  "version": "1.0.0",
+  "description": "Local disk-image snapshot repository with 4 KiB paging, content-shared storage, GC and crash-safe commits",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.6"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.ts",
+    "check": "node --check src/storage.ts && node --check src/lock.ts && node --check src/repo.ts && node --check src/cli.ts && node --check tests/*.test.ts && node --check tests/workers/*.ts",
+    "cli": "node src/cli.ts"
+  }
+}

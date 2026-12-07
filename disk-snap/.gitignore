@@ -1,0 +1,7 @@
+node_modules/
+*.log
+# Local repositories / restored images created during manual runs
+myrepo/
+repo/
+*.img
+*.tmp-*
