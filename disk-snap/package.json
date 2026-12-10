@@ -9,7 +9,9 @@
   },
   "scripts": {
     "test": "node --test tests/*.test.ts",
-    "check": "node --check src/storage.ts && node --check src/lock.ts && node --check src/repo.ts && node --check src/cli.ts && node --check tests/*.test.ts && node --check tests/workers/*.ts",
-    "cli": "node src/cli.ts"
+    "check": "node --check src/storage.ts && node --check src/lock.ts && node --check src/repo.ts && node --check src/cli.ts && node --check src/dr.ts && node --check src/dr-cli.ts && node --check tests/*.test.ts && node --check tests/helpers-dr.ts && node --check tests/acceptance-dr.ts && node --check tests/workers/*.ts",
+    "cli": "node src/cli.ts",
+    "dr": "node src/dr-cli.ts",
+    "accept:dr": "node tests/acceptance-dr.ts"
   }
 }

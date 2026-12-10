@@ -392,6 +392,11 @@ export class Snapshot {
     return decodeRecord(id, this.storage.readFile(this.storage.versionPath(id)));
   }
 
+  /** Read one committed version record; throws if the id does not exist. */
+  getVersion(id: string): VersionInfo {
+    return this.readVersion(id);
+  }
+
   listVersions(): VersionInfo[] {
     const out: VersionInfo[] = [];
     for (const name of this.listRecordFiles()) {
@@ -422,6 +427,14 @@ export class Snapshot {
     length: number;
     edits?: SaveEdit[];
     comment?: string;
+    /**
+     * DR replay only: publish under an existing (original) 16-hex version id
+     * instead of minting a random one, so a rebuilt repository preserves the
+     * exact version numbers and parent edges recorded in the disaster log.
+     */
+    fixedId?: string;
+    /** DR replay only: preserve the original commit timestamp. */
+    createdAt?: number;
   }): VersionInfo {
     this.lock.acquire();
     try {
@@ -429,6 +442,9 @@ export class Snapshot {
       const { length } = params;
       if (!Number.isInteger(length) || length < 0) {
         throw new Error("length must be a non-negative integer");
+      }
+      if (params.fixedId !== undefined && !/^[0-9a-f]{16}$/.test(params.fixedId)) {
+        throw new Error(`fixedId must be 16 lowercase hex chars, got ${params.fixedId}`);
       }
       const pageCount = Math.ceil(length / PAGE_SIZE);
       let rootObject = 0;
@@ -456,12 +472,12 @@ export class Snapshot {
       }
 
       const info: VersionInfo = {
-        id: randomBytes(8).toString("hex"),
+        id: params.fixedId ?? randomBytes(8).toString("hex"),
         parentId,
         length,
         rootObject,
         levels,
-        createdAt: Date.now(),
+        createdAt: params.createdAt ?? Date.now(),
         comment: (params.comment ?? "").slice(0, 16),
       };
       // Persist the allocation high-water mark once per commit; if we crash
@@ -481,7 +497,11 @@ export class Snapshot {
     this.lock.acquire();
     try {
       const path = this.storage.versionPath(id);
-      if (!this.storage.exists(path)) throw new Error(`version ${id} not found`);
+      if (!this.storage.exists(path)) {
+        const err = new Error(`version ${id} not found`) as NodeJS.ErrnoException;
+        err.code = "ENOENT";
+        throw err;
+      }
       // Unlink the record only: descendants keep their own records and root
       // tables, so they remain restorable at their own lengths and contents.
       this.storage.remove(path);

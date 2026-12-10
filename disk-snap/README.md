@@ -17,6 +17,11 @@
 - 跨进程互斥锁，允许不同进程同时发起保存与回收（串行完成，二者都成功）。
 - 进程被 `SIGKILL` 后重开，已确认且未删除的版本仍可用；中断的保存要么完整可见、
   要么完全不可见。
+- **增量灾备（DR）**：冻结一份固定底份（1024 页底稿即 4 MiB 原始镜像 + 自描述清单），
+  之后所有并发保存/删除只追加到一条带 CRC 分帧的增量日志；每次成功都返回
+  `{ seq, offset }` 可恢复位置。仅凭底份 + 日志即可在空仓库还原任一确认位置的
+  版本号、父子关系与镜像；接收端分段解析、半条变更不可见，强杀后从更早确认位置
+  重送，不漏发、不重复发布。见下文「增量灾备」。
 
 ## 目录结构
 
@@ -25,17 +30,27 @@ disk-snap/
 ├─ package.json          # 仅脚本与引擎声明，dependencies 为空
 ├─ src/
 │  ├─ storage.ts         # 文件系统层：计量读取 + 崩溃安全的原子写
-│  ├─ lock.ts            # 基于 mkdir(O_EXCL) 的跨进程互斥锁（含死锁接管）
-│  ├─ repo.ts            # Snapshot 仓库核心：页表树、版本记录、校验、恢复、GC
-│  └─ cli.ts             # 命令行入口
+│  ├─ lock.ts             # 基于 mkdir(O_EXCL) 的跨进程互斥锁（含死锁接管）
+│  ├─ repo.ts             # Snapshot 仓库核心：页表树、版本记录、校验、恢复、GC
+│  ├─ dr.ts               # 增量灾备：分帧追加日志、CRC、分段解析、固定底份、空仓重放、检查点
+│  └─ cli.ts              # 命令行入口（快照仓库）
+│     dr-cli.ts           # 灾备命令行：freeze-base / scan / replay
 └─ tests/
-   ├─ helpers.ts         # 确定性数据生成（所有页互异且非零）
-   ├─ snap.test.ts       # 功能测试（保存/分叉/共享/校验/恢复/删除/GC）
+   ├─ helpers.ts          # 确定性数据生成（所有页互异且非零）
+   ├─ helpers-dr.ts       # DR 场景编排：1024 页底份 + 两支×32 叉、崩溃/续传、预言机
+   ├─ acceptance-dr.ts   # ★ 一条验收命令：构建历史→校验 1 MiB→回收源库→逐位置重放→强杀续传
+   ├─ snap.test.ts        # 功能测试（保存/分叉/共享/校验/恢复/删除/GC）
+   ├─ dr.test.ts          # 灾备测试（分帧/分段/日志恢复/全量历史/空仓重放/强杀续传）
    ├─ multi-process.test.ts  # 多进程并发保存+回收、SIGKILL 崩溃恢复
    ├─ gc-reclaim.test.ts # 关库前后已分配字节必须下降
-   ├─ bound-a.test.ts    # 上限 1：存储逻辑长度净增 ≤ 2 MiB
-   ├─ bound-b.test.ts    # 上限 2：新进程恢复末版读取字节 ≤ 64 KiB
-   └─ workers/           # 被测试以独立进程拉起的脚本
+   ├─ bound-a.test.ts     # 上限 1：存储逻辑长度净增 ≤ 2 MiB
+   ├─ bound-b.test.ts     # 上限 2：新进程恢复末版读取字节 ≤ 64 KiB
+   └─ workers/            # 被测试以独立进程拉起的脚本
+      ├─ worker-concurrent.ts
+      ├─ worker-crash.ts
+      ├─ worker-restore-meter.ts
+      ├─ worker-dr-branch.ts   # 两支并发生产者：每轮保存一个新页并删除本支旧版
+      └─ worker-dr-receive.ts  # 分段接收端：半条挂起钩子 + SIGKILL + 检查点续传
 ```
 
 ## 一分钟上手
@@ -150,6 +165,128 @@ length BE u64(8) | rootObject BE u64(8) | parentId 16B(左对齐补零) | commen
 2. **恢复读放大 ≤ 64 KiB**（`tests/bound-b.test.ts`）：2 页底稿 + 4096 次单页替换分叉；
    从**全新进程**打开仓库到恢复末版结束，向存储层请求读取的字节数（命中 OS 缓存同样
    计数，旁文件也计入）实测 **≈ 48.4 KiB**，上限 64 KiB。
+
+## 增量灾备：固定底份 + 追加日志（DR）
+
+离线构建机的源库可能被回收。灾备层只依赖两样东西，且都落在普通文件里、零外部服务：
+
+1. **一份固定底份** `dr-base/`：`base.img`（底稿原始镜像，场景中为 1024×4 KiB = 4 MiB，
+   SHA-256 校验）+ `base.meta.json`（底版的原始 16 位版本号、长度、树深、时间戳、注释、哈希）。
+   底份冻结后永不改写。
+2. **一条追加日志** `dr-log/log.bin`：自分帧、带 CRC-32 的变更流。每次成功的
+   保存/删除追加恰好一帧，并向调用方返回可恢复位置 `Position { seq, offset }`
+   （`seq` 从 1 连续；`offset` 是该帧结束后的日志字节偏移，可直接定位重送点）。
+
+帧布局：`magic "DSDR" | format=1 | type(1=save/2=delete) | seq u64LE | payloadLen u32LE
+| crc32 u32LE | payload`。SAVE 载荷内嵌原始版本号/父版本号（各 8 原始字节）、长度、
+树深、时间戳、注释，以及若干 `(逻辑页号 u32 + 4096 字节)` 编辑；DELETE 载荷只有被删
+版本号。因此日志是**逻辑操作流**：重放时按原父子关系用仓库自身的分叉/树复制机制重建，
+版本号与镜像逐字节还原。
+
+### ★ 验收命令（约 5–6 秒，预算 80 秒）
+
+```bash
+cd /workspace/disk-snap
+node tests/acceptance-dr.ts        # 或 npm run accept:dr
+# 也可从任意目录用绝对路径：node /workspace/disk-snap/tests/acceptance-dr.ts
+```
+
+该命令在临时目录（可用 `DR_ACCEPT_DIR=/path` 指定，报告写入 `<dir>/accept-report.json`）
+中一次性完成并逐项断言：
+
+- 用 **1024 个两两互异、逐字节非零的页**（确定性 `makePage(0..1023)`）构建底稿并冻结底份；
+- 拉起**两个独立进程** `worker-dr-branch.ts A|B` 并发执行：各从底份连续分叉 **32 次**，
+  每次只换一个全新互异非零页（A 用种子 10_000_001..32、步长 97；B 用 20_000_001..32、
+  步长 89、落在第二个 512 页叶区），随后删除本支上一版（第 1 轮删除共享底版，
+  两个进程用一次性就绪屏障保证两支的首叉都已提交后才删共享底版，删除幂等）；
+- 共 128 次成功操作 = 64 save + 64 delete，返回的 `seq/offset` 与磁盘帧边界一一对应、
+  seq 恰为 1..128；并校验 1024 底页与 64 替换页全部互异且非零；
+- **完整增量日志实测 268 270 B（262.0 KiB）≤ 1 MiB**（约为上限的 1/4）；
+- `rm -rf` 回收源库后，仅用 `dr-base/` + `log.bin` 在**全新空仓库**重放
+  `seq = 0,1,32,64,96,128` 等确认位置：版本号集合、父链、元数据、每个变更页全部一致；
+  末位 A32/B32 两个支尖各恢复完整 4 MiB 镜像，与独立预言机逐字节相同；
+- 分段接收端以 64 B 段长拉取，在某条 SAVE 帧只收到头部+少量载荷时打印 `half` 并挂起，
+  父进程随即 **SIGKILL**；断言接收端检查点停在 `target-1`、已发布仓库只含上一完整位置的
+  版本集合且全部 verify 通过；重启接收端并**从更早的确认位置 `checkpoint.seq`（含一帧重叠）**
+  以 257 B 段长重送，最终恰为两个支尖、镜像正确；再用一个全新接收端整段重收（无漏发）
+  以及对已发布副本重放末帧（无重复发布）双重验证幂等；
+- 打印各阶段耗时与总耗时，超过 80 s 或任一数值闸门失败则退出码非 0。
+
+最近一次实测：总耗时 **≈ 5.4 s**（其中底份 0.5 s、并发历史 0.5 s、7 个空仓重放探针
+2.2 s、强杀续传 1.8 s）。
+
+### 命令行
+
+```bash
+# 把源仓库的某个已确认版本冻结为固定底份
+node src/dr-cli.ts freeze-base ./source-repo <baseVersionId> ./dr-base
+
+# 查看增量日志的全部位置/记录（--json 输出机器可读）
+node src/dr-cli.ts scan --log ./dr-log/log.bin
+node src/dr-cli.ts scan --log ./dr-log/log.bin --json
+
+# 只用底份 + 日志，在空仓库还原到任一确认位置（--seq 0 = 仅底份；省略 = 全程）
+node src/dr-cli.ts replay --base ./dr-base --log ./dr-log/log.bin --out ./restored-repo [--seq 128]
+# 之后即可用既有 CLI 验收：
+node src/cli.ts ./restored-repo list
+node src/cli.ts ./restored-repo verify --version <A32-id>
+node src/cli.ts ./restored-repo restore --version <A32-id> --out a32.img
+```
+
+### 编程接口（`src/dr.ts`）
+
+```ts
+import { Snapshot } from "./src/repo.ts";
+import { DrProducer, DrJournal, DrBase, replayHistory, FrameParser } from "./src/dr.ts";
+
+const source = Snapshot.open("./source-repo", { durable: false });
+const dr = new DrProducer("./dr-log", source);          // 内部持有跨进程日志锁
+const { info, position } = dr.save({                    // 保存：源库提交 + 追加一帧
+  fromVersionId: baseId, length: 4096 * 1024,
+  edits: [{ page: 7, data: newPage }], comment: "A1",
+});
+console.log(position);                                   // { seq: 3, offset: 12573 } 可恢复位置
+dr.delete(prevTipId);                                    // 删除同样追加一帧、返回位置（幂等）
+
+// 源库已回收：仅凭底份 + 日志在空仓库还原任意确认位置
+const restored = replayHistory({
+  baseDir: "./dr-base", logPath: "./dr-log/log.bin",
+  outRepoDir: "./empty-repo", seq: 64,                   // 任一确认位置；0=仅底份
+});
+const atPosition = restored.repo.listVersions();       // 该确认位置存在的全部版本
+const tipAtPosition = atPosition[atPosition.length - 1];
+restored.repo.verify(tipAtPosition.id);
+restored.repo.restore(tipAtPosition.id, "./position-64.img"); // 精确镜像落盘
+
+// 分段接收：任意字节块喂入解析器，完整且 CRC 正确才产出记录
+const parser = new FrameParser();                        // 续传时可传起始绝对偏移
+parser.feed(chunk);
+for (;;) {
+  const peek = parser.next();
+  if (peek.status === "ok") { applyRecord(replicaRepo, peek.record); saveCheckpoint(dir, {seq: peek.record.seq, offset: peek.record.offset, updatedAt: Date.now()}); }
+  else if (peek.status === "need-more") { /* 半条变更：对外仍只可见上一检查点 */ break; }
+  else throw new Error(peek.reason);
+}
+```
+
+### 崩溃与 Exactly-Once 语义
+
+- **半条不可见**：帧有定长头 + 长度 + CRC；`FrameParser` 在整帧到齐且 CRC 通过前不产出记录，
+  接收端不会把半条变更写入版本仓库，检查点也不前进。
+- **强杀恢复**：接收端每应用一帧（版本记录原子改名是提交点）后原子写
+  `dr-receiver-state.json`。被 SIGKILL 后重启，可按检查点或显式 `--from-seq P`
+  从更早的帧边界重送（`DrJournal.findStartOffset` / `findFrameStartOffset` 定位字节偏移，
+  段长可任意）。
+- **不漏不重**：重放的 SAVE 一律使用日志里的原始 16 位版本号发布到
+  `versions/<id>.v`（`Snapshot.save({ fixedId, createdAt })`），重复投递同一帧只是
+  用同一 id 原子重写同一版本记录（内部对象 id 会新建，孤儿对象由既有 GC 回收）；
+  DELETE 幂等（记录不存在即跳过）。因此任意重叠重送后版本集合与镜像都收敛到同一状态，
+  不会出现重复版本号。
+- **生产者侧尾损修复**：日志追加持 `mkdir` 跨进程锁并分配连续 seq；若生产者在追加途中
+  被 kill，下一个持锁者先把尾部不完整/CRC 坏帧截断（只清 torn tail），再续号追加。
+
+灾备测试见 `tests/dr.test.ts`（`node --test tests/dr.test.ts`，约 7 秒），
+端到端验收即上面的 `tests/acceptance-dr.ts`。
 
 ## 设计取舍
 
