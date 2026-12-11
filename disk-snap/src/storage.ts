@@ -15,6 +15,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
   statSync,
@@ -62,6 +63,9 @@ export class Storage {
   nextIdPath(): string {
     return join(this.objectsDir, "NEXT-ID");
   }
+  packPath(name: string): string {
+    return join(this.objectsDir, name);
+  }
   joinObject(name: string): string {
     return join(this.objectsDir, name);
   }
@@ -77,6 +81,19 @@ export class Storage {
   readFile(path: string): Buffer {
     const buf = readFileSync(path);
     this.bytesRead += buf.length;
+    return buf;
+  }
+
+  /** Read `length` bytes at `position` from an already-open file (metered). */
+  readRange(fd: number, position: number, length: number): Buffer {
+    const buf = Buffer.alloc(length);
+    let off = 0;
+    while (off < length) {
+      const n = readSync(fd, buf, off, length - off, position + off);
+      if (n <= 0) throw new Error(`short read at ${position} (wanted ${length})`);
+      off += n;
+    }
+    this.bytesRead += length;
     return buf;
   }
 
@@ -98,6 +115,21 @@ export class Storage {
 
   openWrite(path: string): number {
     return openSync(path, "wx");
+  }
+  openRead(path: string): number {
+    return openSync(path, "r");
+  }
+  /** Open a pack file for appending (creates it if absent). */
+  openAppend(path: string): number {
+    return openSync(path, "a");
+  }
+  append(fd: number, data: Buffer): void {
+    let off = 0;
+    while (off < data.length) {
+      const n = writeSync(fd, data, off, data.length - off);
+      if (n <= 0) throw new Error("short append");
+      off += n;
+    }
   }
   close(fd: number): void {
     closeSync(fd);

@@ -18,6 +18,7 @@ Usage:
   node src/cli.ts <repo> restore --version ID --out FILE
   node src/cli.ts <repo> delete --version ID
   node src/cli.ts <repo> gc
+  node src/cli.ts <repo> consolidate [--batch N] [--rounds N]
   node src/cli.ts <repo> stats
 
 A blank image needs no init (open creates the layout); "init" just creates it
@@ -161,6 +162,22 @@ function main(): void {
     case "gc": {
       const r = repo.gc();
       console.log(`gc: removed ${r.deletedObjects} objects, freed ${r.freedBytes} bytes`);
+      return;
+    }
+
+    case "consolidate": {
+      const batch = Number(one(flags, "batch") ?? "32");
+      if (!Number.isInteger(batch) || batch <= 0) throw new Error("--batch must be a positive integer");
+      const rounds = one(flags, "rounds");
+      if (rounds !== undefined) {
+        const n = Number(rounds);
+        let packed = 0;
+        for (let i = 0; i < n; i++) packed += repo.consolidateBatch(batch).packed;
+        console.log(`consolidated ${packed} records (${n} rounds of ${batch})`);
+        return;
+      }
+      const r = repo.consolidateAll(batch);
+      console.log(`consolidated ${r.packed} records`);
       return;
     }
 

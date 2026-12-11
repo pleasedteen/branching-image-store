@@ -5,6 +5,8 @@
 //   objects/o<id>          object payload (a 4 KiB page, or a page-table page)
 //   objects/o<id>.sha256   expected SHA-256 of that object (sidecar)
 //   objects/NEXT-ID        high-water mark for object id allocation
+//   objects/PACK.<gen>     consolidated records (see store.ts)
+//   objects/PACK.index     pack directory, published atomically
 //   versions/<hex16>.v     one immutable, self-describing version record
 //   lock/                  mkdir-based cross-process mutex while held
 //
@@ -17,10 +19,28 @@
 // unchanged payload pages keep the same object ids, so storage is shared
 // before and after a fork. Payload objects are additionally content-addressed
 // (deduplicated by SHA-256) so identical pages share one object.
+//
+// Retaining every version of a long chain still leaves one table file per
+// fork, so file count would grow without bound. consolidateBatch() folds those
+// files into a constant number of pack files (src/store.ts). The commit
+// protocol is unchanged: during consolidation only an append-only pack and an
+// atomically-replaced index change, so concurrent saves/deletes/restores keep
+// working, and a process killed mid-consolidation leaves every committed
+// version readable from its loose file. A later gc reclaims the bytes.
 import { createHash, randomBytes } from "node:crypto";
 import { basename } from "node:path";
 import { Storage } from "./storage.ts";
 import { RepoLock } from "./lock.ts";
+import {
+  KIND_OBJECT,
+  KIND_VERSION,
+  PackStore,
+  isVersionKey,
+  keyOfObject,
+  keyOfVersion,
+  objectIdOfKey,
+  versionIdOfKey,
+} from "./store.ts";
 
 export const PAGE_SIZE = 4096;
 const ENTRIES = PAGE_SIZE / 8; // 512 entries per table page
@@ -134,10 +154,12 @@ export class Snapshot {
   private nextId = 1;
   private idToHash = new Map<number, string>();
   private lock: RepoLock;
+  private pack: PackStore;
 
   private constructor(storage: Storage) {
     this.storage = storage;
     this.lock = new RepoLock(storage.lockDir);
+    this.pack = new PackStore(storage, storage.objectsDir);
     this.loadCatalog();
   }
 
@@ -148,6 +170,7 @@ export class Snapshot {
 
   // ---- catalog ------------------------------------------------------------
 
+  /** Highest object id the pack knows about (possibly stale; refreshed on lock). */
   private loadCatalog(): void {
     // Only scan names (a directory listing, not a byte read). Hash sidecars
     // are loaded lazily on first use so opening a large repository in a fresh
@@ -157,6 +180,12 @@ export class Snapshot {
       const m = /^o(\d+)(?:\.sha256)?$/.exec(name);
       if (m) {
         const id = Number(m[1]);
+        if (id > maxId) maxId = id;
+      }
+    }
+    for (const key of this.pack.keys()) {
+      if (!isVersionKey(key)) {
+        const id = objectIdOfKey(key);
         if (id > maxId) maxId = id;
       }
     }
@@ -185,6 +214,12 @@ export class Snapshot {
         if (id > maxId) maxId = id;
       }
     }
+    for (const key of this.pack.keys()) {
+      if (!isVersionKey(key)) {
+        const id = objectIdOfKey(key);
+        if (id > maxId) maxId = id;
+      }
+    }
     if (this.storage.exists(this.storage.nextIdPath())) {
       try {
         const saved = Number(this.storage.readFile(this.storage.nextIdPath()).toString("utf8").trim());
@@ -194,10 +229,46 @@ export class Snapshot {
     this.nextId = Math.max(this.nextId, maxId + 1);
   }
 
-  /** Lazily load (and meter) the expected hash sidecar for an object. */
+  // ---- unified object / record reads (pack first, then loose file) --------
+
+  private packedObject(id: number): Buffer | undefined {
+    return this.pack.read(keyOfObject(id));
+  }
+
+  /**
+   * Read an object, preferring the pack and falling back to its loose file.
+   * A concurrent consolidation can unlink the loose file between our exists()
+   * check and the read (or after the index refresh), so an ENOENT re-checks
+   * the pack before failing.
+   */
+  private readObject(id: number): Buffer {
+    const packed = this.packedObject(id);
+    if (packed !== undefined) return packed;
+    try {
+      return this.storage.readFile(this.storage.objectPath(id));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      const fresh = this.pack.readFresh(keyOfObject(id));
+      if (fresh !== undefined) return fresh;
+      throw err;
+    }
+  }
+
+  private hasObject(id: number): boolean {
+    if (this.pack.lookup(keyOfObject(id)) !== undefined) return true;
+    if (this.storage.exists(this.storage.objectPath(id))) return true;
+    return this.pack.hasFresh(keyOfObject(id));
+  }
+
+  /** Expected hash: pack entry, then sidecar file, else undefined. */
   private expectedHash(id: number): string | undefined {
     const cached = this.idToHash.get(id);
     if (cached !== undefined) return cached;
+    const packed = this.pack.lookup(keyOfObject(id));
+    if (packed) {
+      this.idToHash.set(id, packed.hash);
+      return packed.hash;
+    }
     const path = this.storage.hashPath(id);
     if (!this.storage.exists(path)) return undefined;
     const hash = this.storage.readFile(path).toString("utf8").trim();
@@ -247,14 +318,9 @@ export class Snapshot {
     return id;
   }
 
-  private readObject(id: number): Buffer {
-    return this.storage.readFile(this.storage.objectPath(id));
-  }
-
   private objectIntact(id: number): { ok: boolean; detail: string } {
     if (id === 0) return { ok: true, detail: "" };
-    const path = this.storage.objectPath(id);
-    if (!this.storage.exists(path)) return { ok: false, detail: "object file missing" };
+    if (!this.hasObject(id)) return { ok: false, detail: "object file missing" };
     let data: Buffer;
     try {
       data = this.readObject(id);
@@ -384,18 +450,34 @@ export class Snapshot {
 
   // ---- version records ----------------------------------------------------
 
-  private listRecordFiles(): string[] {
-    return this.storage.listVersions().filter((n) => n.endsWith(".v"));
+  /** Version ids present on disk as loose records OR inside the pack. */
+  private listRecordIds(): string[] {
+    const ids = new Set<string>();
+    for (const name of this.storage.listVersions()) {
+      if (name.endsWith(".v")) ids.add(basename(name, ".v"));
+    }
+    for (const key of this.pack.keys()) {
+      if (isVersionKey(key)) ids.add(versionIdOfKey(key));
+    }
+    return [...ids];
   }
 
   private readVersion(id: string): VersionInfo {
-    return decodeRecord(id, this.storage.readFile(this.storage.versionPath(id)));
+    const packed = this.pack.read(keyOfVersion(id));
+    if (packed !== undefined) return decodeRecord(id, packed);
+    try {
+      return decodeRecord(id, this.storage.readFile(this.storage.versionPath(id)));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+      const fresh = this.pack.readFresh(keyOfVersion(id));
+      if (fresh !== undefined) return decodeRecord(id, fresh);
+      throw new Error(`version ${id} not found`);
+    }
   }
 
   listVersions(): VersionInfo[] {
     const out: VersionInfo[] = [];
-    for (const name of this.listRecordFiles()) {
-      const id = basename(name, ".v");
+    for (const id of this.listRecordIds()) {
       try {
         out.push(this.readVersion(id));
       } catch (err) {
@@ -481,10 +563,13 @@ export class Snapshot {
     this.lock.acquire();
     try {
       const path = this.storage.versionPath(id);
-      if (!this.storage.exists(path)) throw new Error(`version ${id} not found`);
+      const inPack = this.pack.lookup(keyOfVersion(id)) !== undefined;
+      if (!this.storage.exists(path) && !inPack) throw new Error(`version ${id} not found`);
       // Unlink the record only: descendants keep their own records and root
       // tables, so they remain restorable at their own lengths and contents.
-      this.storage.remove(path);
+      // A packed record is removed by dropping its index entry (atomically).
+      if (this.storage.exists(path)) this.storage.remove(path);
+      if (inPack) this.pack.removeKeys([keyOfVersion(id)]);
     } finally {
       this.lock.release();
     }
@@ -633,16 +718,18 @@ export class Snapshot {
 
   /**
    * Reclaim every object no longer reachable from a retained version record,
-   * including payload pages and page-table pages. Returns what was freed.
+   * including payload pages and page-table pages — whether stored loose or in
+   * the pack. Loose files are unlinked; packed entries are dropped and the
+   * pack is compacted into a fresh generation. Returns what was freed.
    */
   gc(): { deletedObjects: number; freedBytes: number } {
     this.lock.acquire();
     try {
       this.refreshAllocation();
       const live = new Set<number>();
-      for (const name of this.listRecordFiles()) {
+      for (const id of this.listRecordIds()) {
         try {
-          this.collect(this.readVersion(basename(name, ".v")), live);
+          this.collect(this.readVersion(id), live);
         } catch {
           /* unreadable records cannot safely anchor objects */
         }
@@ -658,6 +745,7 @@ export class Snapshot {
       let freedBytes = 0;
       for (const name of this.storage.listObjects()) {
         if (keep.has(name)) continue;
+        if (/^PACK\./.test(name)) continue; // handled by the pack rewrite
         const isObject = /^o\d+(\.sha256)?$/.test(name);
         const isLeftoverTemp = name.includes(".tmp-");
         if (!isObject && !isLeftoverTemp) continue;
@@ -670,6 +758,13 @@ export class Snapshot {
           this.storage.remove(path);
         } catch { /* already gone */ }
       }
+
+      // Drop packed objects that are no longer reachable and repack the
+      // survivors into a fresh generation. Every packed version record is live
+      // (deleteVersion removes its key immediately), so records always stay.
+      const rewrite = this.pack.rewrite((e) => isVersionKey(e.key) || live.has(objectIdOfKey(e.key)));
+      freedBytes += rewrite.freedBytes;
+      deletedObjects += rewrite.dropped;
 
       // Sweep temp files left in either directory by a process killed mid-write.
       // Such files are never referenced by a committed record, so removing them
@@ -722,9 +817,9 @@ export class Snapshot {
 
   stats(): RepoStats {
     const live = new Set<number>();
-    for (const name of this.listRecordFiles()) {
+    for (const id of this.listRecordIds()) {
       try {
-        this.collect(this.readVersion(basename(name, ".v")), live);
+        this.collect(this.readVersion(id), live);
       } catch { /* ignore */ }
     }
     let objects = 0;
@@ -736,11 +831,124 @@ export class Snapshot {
         payloadBytes += this.storage.stat(this.storage.joinObject(name)).size;
       } catch { /* gone */ }
     }
+    for (const key of this.pack.keys()) {
+      if (isVersionKey(key)) continue;
+      objects += 1;
+      const entry = this.pack.lookup(key);
+      if (entry) payloadBytes += entry.length;
+    }
     return {
-      versions: this.listRecordFiles().length,
+      versions: this.listRecordIds().length,
       liveObjects: live.size,
-      orphanObjects: objects - live.size,
+      orphanObjects: Math.max(0, objects - live.size),
       payloadBytes,
     };
+  }
+
+  // ---- background consolidation -------------------------------------------
+
+  /**
+   * One increment of the background fold: move up to `maxRecords` loose
+   * object files (payload pages and page-table pages) and version records into
+   * the pack, then unlink the loose copies. Returns how many records were
+   * packed and how much work is left.
+   *
+   * The whole increment runs under the repository lock, so it can never
+   * observe a half-written object or resurrect a version a concurrent caller
+   * just deleted. The lock is released between increments, which is what lets
+   * a long consolidation run stop and resume without blocking other
+   * processes for more than one small batch.
+   *
+   * Ordering inside an increment is what makes it crash-safe:
+   *   1. read complete loose files (never `.tmp-` names);
+   *   2. append their bytes to the pack and fsync;
+   *   3. atomically publish the index that references them;
+   *   4. only then unlink the loose files.
+   * A crash before step 3 leaves the loose files authoritative and ignores
+   * the unreferenced pack tail. A crash after step 3 leaves either the loose
+   * copy, the packed copy, or both — all readable.
+   */
+  consolidateBatch(maxRecords = 32): { packed: number; remaining: number } {
+    this.lock.acquire();
+    try {
+      this.refreshAllocation();
+      const packed = new Set(this.pack.keys());
+      const records: Array<{ key: bigint; kind: number; data: Buffer }> = [];
+      const unlink: string[] = [];
+
+      // Version records first: a packed record may reference objects that are
+      // still loose, which is fine (reads fall back to loose files).
+      for (const name of this.storage.listVersions()) {
+        if (!name.endsWith(".v")) continue;
+        const id = basename(name, ".v");
+        const key = keyOfVersion(id);
+        const path = this.storage.joinVersion(name);
+        if (packed.has(key)) { unlink.push(path); continue; }
+        if (records.length >= maxRecords) continue;
+        records.push({ key, kind: KIND_VERSION, data: this.storage.readFile(path) });
+        unlink.push(path);
+      }
+      for (const name of this.storage.listObjects()) {
+        const m = /^o(\d+)$/.exec(name);
+        if (!m) continue;
+        const id = Number(m[1]);
+        const key = keyOfObject(id);
+        const path = this.storage.joinObject(name);
+        const sidecar = this.storage.hashPath(id);
+        if (packed.has(key)) {
+          unlink.push(path);
+          if (this.storage.exists(sidecar)) unlink.push(sidecar);
+          continue;
+        }
+        if (records.length >= maxRecords) continue;
+        records.push({ key, kind: KIND_OBJECT, data: this.storage.readFile(path) });
+        unlink.push(path);
+        if (this.storage.exists(sidecar)) unlink.push(sidecar);
+      }
+      // Sweep sidecars whose object is already packed or no longer exists.
+      for (const name of this.storage.listObjects()) {
+        const m = /^o(\d+)\.sha256$/.exec(name);
+        if (!m) continue;
+        const id = Number(m[1]);
+        const sidecar = this.storage.joinObject(name);
+        if (unlink.includes(sidecar)) continue;
+        const packedNow = packed.has(keyOfObject(id)) || records.some((r) => r.key === keyOfObject(id));
+        const looseObject = this.storage.exists(this.storage.objectPath(id));
+        if (packedNow || !looseObject) unlink.push(sidecar);
+      }
+
+      if (records.length > 0) this.pack.append(records);
+      for (const path of unlink) {
+        try { this.storage.remove(path); } catch { /* already gone */ }
+      }
+      return { packed: records.length, remaining: this.looseWorkLeft() };
+    } finally {
+      this.lock.release();
+    }
+  }
+
+  /** Number of loose files that still need folding into the pack. */
+  private looseWorkLeft(): number {
+    const packed = new Set(this.pack.keys());
+    let left = 0;
+    for (const name of this.storage.listVersions()) {
+      if (name.endsWith(".v") && !packed.has(keyOfVersion(basename(name, ".v")))) left += 1;
+    }
+    for (const name of this.storage.listObjects()) {
+      const m = /^o(\d+)$/.exec(name);
+      if (m && !packed.has(keyOfObject(Number(m[1])))) left += 1;
+    }
+    return left;
+  }
+
+  /** Fold everything into the pack (convenience for one-shot callers). */
+  consolidateAll(maxRecords = 32): { packed: number } {
+    let packed = 0;
+    for (;;) {
+      const r = this.consolidateBatch(maxRecords);
+      packed += r.packed;
+      if (r.remaining === 0 && r.packed === 0) break;
+    }
+    return { packed };
   }
 }

@@ -14,9 +14,13 @@
 - 校验会指出缺失或损坏的**逻辑页**编号；只要目标版本所需页都完好就能恢复。
 - 恢复失败绝不留下半成品（先写临时文件，校验通过后再原子改名）。
 - 垃圾回收（GC）释放无任何保留版本引用的页载荷与页表。
+- 后台整理（consolidate）把每版本一个的小文件折进**固定数量**的 pack 文件；
+  保留了 1024 次单页分叉的全部版本后，从仓库根递归清点的文件数仍 ≤ 64。
 - 跨进程互斥锁，允许不同进程同时发起保存与回收（串行完成，二者都成功）。
 - 进程被 `SIGKILL` 后重开，已确认且未删除的版本仍可用；中断的保存要么完整可见、
   要么完全不可见。
+- 整理被 `SIGKILL` 打断后，无需先重跑整理：所有已确认且未删除的版本都能按原编号
+  逐字节恢复；已删除的版本不会复活。
 
 ## 目录结构
 
@@ -26,7 +30,8 @@ disk-snap/
 ├─ src/
 │  ├─ storage.ts         # 文件系统层：计量读取 + 崩溃安全的原子写
 │  ├─ lock.ts            # 基于 mkdir(O_EXCL) 的跨进程互斥锁（含死锁接管）
-│  ├─ repo.ts            # Snapshot 仓库核心：页表树、版本记录、校验、恢复、GC
+│  ├─ store.ts           # pack 存储：把许多小文件折成固定数量的文件
+│  ├─ repo.ts            # Snapshot 仓库核心：页表树、版本记录、校验、恢复、GC、整理
 │  └─ cli.ts             # 命令行入口
 └─ tests/
    ├─ helpers.ts         # 确定性数据生成（所有页互异且非零）
@@ -35,6 +40,9 @@ disk-snap/
    ├─ gc-reclaim.test.ts # 关库前后已分配字节必须下降
    ├─ bound-a.test.ts    # 上限 1：存储逻辑长度净增 ≤ 2 MiB
    ├─ bound-b.test.ts    # 上限 2：新进程恢复末版读取字节 ≤ 64 KiB
+   ├─ consolidate-helpers.ts # 1024 次分叉的共享夹具与期望镜像
+   ├─ consolidate.test.ts    # 文件数上限：正常跑完整理后 ≤ 64 个文件
+   ├─ consolidate-interrupt.test.ts # 整理中断后重开/重跑：恢复正确且最终 ≤ 64
    └─ workers/           # 被测试以独立进程拉起的脚本
 ```
 
@@ -43,8 +51,10 @@ disk-snap/
 不需要 `npm install`（没有任何依赖）。在本目录执行：
 
 ```bash
-# 运行全部测试，约 30 秒，远低于 80 秒
+# 运行全部测试，约 37 秒，远低于 80 秒
 node --test tests/*.test.ts
+# 或只跑整理相关（正常完成 + 中断后重跑），约 10 秒
+npm run test:consolidate
 # 或
 npm test
 ```
@@ -64,13 +74,17 @@ node src/cli.ts ./myrepo list
 # 从上一版本分叉：覆盖第 0 页、把第 3 页清零，长度不变
 node src/cli.ts ./myrepo save --from <ID> --length 16384 --set 0=rep.bin --zero 3 --comment second
 
-# 校验 / 恢复 / 删除 / 回收 / 统计
+# 校验 / 恢复 / 删除 / 回收 / 整理 / 统计
 node src/cli.ts ./myrepo verify  --version <ID>
 node src/cli.ts ./myrepo restore --version <ID> --out image.img
 node src/cli.ts ./myrepo delete  --version <ID>
 node src/cli.ts ./myrepo gc
+node src/cli.ts ./myrepo consolidate [--batch 32] [--rounds N]
 node src/cli.ts ./myrepo stats
 ```
+
+`consolidate` 不带 `--rounds` 时一次折完；带 `--rounds N` 只做 N 个增量批次就返回，
+因此可以在后台循环调用、随时被打断。`--batch` 是每批折入的记录数（默认 32）。
 
 `--no-fsync` 仅供测试加速使用；生产场景保持默认（每次提交 `fsync` + 目录 `fsync`）。
 
@@ -102,6 +116,8 @@ repo.verify(v2.id);                                   // { ok, pages, issues:[{l
 repo.restore(v2.id, "./image.img");                   // 校验通过才原子落盘
 repo.deleteVersion(v1.id);                            // 删祖先，后代仍可恢复
 repo.gc();                                            // 释放无引用对象
+repo.consolidateAll(32);                              // 折进 pack，文件数有界
+repo.consolidateBatch(32);                            // 只做一个增量批次
 repo.stats();                                         // { versions, liveObjects, orphanObjects, payloadBytes }
 repo.storage.bytesRead;                               // 计量：本进程向存储层请求读取的字节数
 ```
@@ -140,7 +156,6 @@ length BE u64(8) | rootObject BE u64(8) | parentId 16B(左对齐补零) | commen
   静默覆盖已存在文件。
 
 ## 两个上限（均由确定性数据验证）
-
 测试数据保证：每组的初始页与替换页**两两互异且非零**；每次从上一版分叉只替换一页；
 保留所有版本。
 
@@ -150,6 +165,32 @@ length BE u64(8) | rootObject BE u64(8) | parentId 16B(左对齐补零) | commen
 2. **恢复读放大 ≤ 64 KiB**（`tests/bound-b.test.ts`）：2 页底稿 + 4096 次单页替换分叉；
    从**全新进程**打开仓库到恢复末版结束，向存储层请求读取的字节数（命中 OS 缓存同样
    计数，旁文件也计入）实测 **≈ 48.4 KiB**，上限 64 KiB。
+3. **文件数 ≤ 64**（`tests/consolidate.test.ts`）：2 页底稿 + **1024** 次单页替换分叉，
+   保留全部版本并停止写入；后台整理完成后，从仓库根**递归**清点，每个指向文件/符号
+   链接的目录项算一项，目录本身不计。整理前实测 5128 个文件，整理后 **3** 个文件
+   （`PACK.<gen>`、`PACK.index`、`objects/NEXT-ID`），上限 64。每个版本仍可按原编号
+   逐字节恢复。
+
+## 后台整理（pack）与文件数上限
+
+保留一条很长分叉链的全部版本时，每页表都是一个小文件，条数随分叉次数线性增长。
+`consolidate()`（`src/store.ts`）把这些小文件折进固定数量的文件，字节不变、计数有界：
+
+```
+objects/PACK.<gen>   追加写入的记录序列
+objects/PACK.index   排序后的定长索引，原子替换发布
+```
+
+- 记录：`magic | kind | tag | key u64 | length u32 | payload | sha256(payload)`。
+  tag 0 的 key 是对象 id（载荷页或页表页），tag 1 的 key 是版本 id（64 字节版本记录）。
+- 先 `fsync` pack 字节，**再**用原子 `rename` 发布索引。索引绝不会引用尚未落盘的字节，
+  所以崩溃只留下“旧索引”或“新索引”，不存在半态。
+- 每一小批整理都在仓库锁内完成（读完整松散文件 → 追加并 `fsync` → 发布索引 → 才
+  `unlink` 松散文件），批次之间释放锁。这样并发进程的保存/删除/恢复只会看到完整状态。
+- 线上/离线两条路径都可用：读对象先查 pack，未命中再读松散文件；因此整理进程被
+  `SIGKILL` 后，**不必先重跑整理**，已确认版本照样能按原编号逐字节恢复。
+- 删除版本会立即从 pack 索引里去掉它的记录（或删松散文件），所以删除不会因中断而
+  复活。`gc()` 会把不可达的 pack 记录/松散对象真正释放，并把 pack 重写进新一代。
 
 ## 设计取舍
 
